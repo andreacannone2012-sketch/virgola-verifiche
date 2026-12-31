@@ -1,0 +1,163 @@
+package it.frumorn.tratto
+
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
+import android.view.MotionEvent
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.core.content.IntentCompat
+import it.frumorn.tratto.data.DoppioClic
+import it.frumorn.tratto.data.Preferenze
+import it.frumorn.tratto.editor.TastoPenna
+import it.frumorn.tratto.ui.LuceStabile
+import it.frumorn.tratto.ui.App
+import it.frumorn.tratto.ui.Filtro
+import it.frumorn.tratto.ui.Schermata
+import it.frumorn.tratto.ui.StatoApp
+import it.frumorn.tratto.ui.editor.SessioneEditor
+import it.frumorn.tratto.ui.theme.TrattoTheme
+
+class MainActivity : ComponentActivity() {
+    private lateinit var stato: StatoApp
+    private var sessione: SessioneEditor? = null
+    private val tasto = TastoPenna { doppioClic() }
+    private val luce = LuceStabile(this) { stato.preferenze.luceStabile }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge(statusBarStyle = SystemBarStyle.auto(0, 0), navigationBarStyle = SystemBarStyle.auto(0, 0))
+        super.onCreate(savedInstanceState)
+        val preferenze = Preferenze(this)
+        stato = StatoApp(applicationContext, TrattoApp.archivio(this), preferenze)
+        stato.caricaIndice()
+        if (savedInstanceState != null) ripristinaStato(savedInstanceState) else gestisci(intent)
+        setContent {
+            TrattoTheme(stato.preferenze.tema) {
+                App(stato) { sessione = it }
+            }
+        }
+    }
+
+    /** Dopo la morte del processo Android riapre la stessa schermata, con ricerca e filtro. */
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(CHIAVE_RICERCA, stato.ricerca)
+        when (val f = stato.filtro) {
+            Filtro.Tutte -> outState.putString(CHIAVE_FILTRO, FILTRO_TUTTE)
+            Filtro.Preferite -> outState.putString(CHIAVE_FILTRO, FILTRO_PREFERITE)
+            Filtro.Libri -> outState.putString(CHIAVE_FILTRO, FILTRO_LIBRI)
+            Filtro.Cestino -> outState.putString(CHIAVE_FILTRO, FILTRO_CESTINO)
+            is Filtro.InCartella -> {
+                outState.putString(CHIAVE_FILTRO, FILTRO_CARTELLA)
+                outState.putString(CHIAVE_CARTELLA, f.id)
+            }
+        }
+        when (val s = stato.schermata) {
+            Schermata.Libreria -> outState.putString(CHIAVE_SCHERMATA, SCHERMATA_LIBRERIA)
+            Schermata.Impostazioni -> outState.putString(CHIAVE_SCHERMATA, SCHERMATA_IMPOSTAZIONI)
+            Schermata.Lezione -> outState.putString(CHIAVE_SCHERMATA, SCHERMATA_LEZIONE)
+            Schermata.Verifiche -> outState.putString(CHIAVE_SCHERMATA, SCHERMATA_VERIFICHE)
+            is Schermata.Editor -> {
+                outState.putString(CHIAVE_SCHERMATA, SCHERMATA_EDITOR)
+                outState.putString(CHIAVE_NOTA, s.id)
+                outState.putString(CHIAVE_ORIGINE, s.origine)
+            }
+        }
+    }
+
+    private fun ripristinaStato(b: Bundle) {
+        stato.ricerca = b.getString(CHIAVE_RICERCA).orEmpty()
+        stato.filtro = when (b.getString(CHIAVE_FILTRO)) {
+            FILTRO_PREFERITE -> Filtro.Preferite
+            FILTRO_LIBRI -> Filtro.Libri
+            FILTRO_CESTINO -> Filtro.Cestino
+            FILTRO_CARTELLA -> b.getString(CHIAVE_CARTELLA)?.let { Filtro.InCartella(it) } ?: Filtro.Tutte
+            else -> Filtro.Tutte
+        }
+        stato.schermata = when (b.getString(CHIAVE_SCHERMATA)) {
+            SCHERMATA_IMPOSTAZIONI -> Schermata.Impostazioni
+            SCHERMATA_LEZIONE -> Schermata.Lezione
+            SCHERMATA_VERIFICHE -> Schermata.Verifiche
+            SCHERMATA_EDITOR -> b.getString(CHIAVE_NOTA)?.let { Schermata.Editor(it, b.getString(CHIAVE_ORIGINE) ?: "nota-$it") } ?: Schermata.Libreria
+            else -> Schermata.Libreria
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        gestisci(intent)
+    }
+
+    private fun gestisci(i: Intent?) {
+        if (i?.component?.className?.endsWith(".NuovaNota") == true) { stato.nuovaNota(origine = "penna"); return }
+        when (i?.action) {
+            AZIONE_NUOVA_NOTA, Intent.ACTION_ASSIST, Intent.ACTION_CREATE_NOTE -> stato.nuovaNota(origine = "penna")
+            // "Apri in Tratto" dalla nota rapida: la nota e' gia' salvata, si apre nell'editor.
+            AZIONE_APRI_NOTA -> i.getStringExtra(EXTRA_NOTA)?.let { stato.schermata = Schermata.Editor(it, origine = "penna") }
+            Intent.ACTION_VIEW -> i.data?.let { importaSePdf(it, i.type) }
+            Intent.ACTION_SEND -> IntentCompat.getParcelableExtra(i, Intent.EXTRA_STREAM, Uri::class.java)?.let { importaSePdf(it, i.type) }
+        }
+    }
+
+    private fun importaSePdf(uri: Uri, tipo: String?) {
+        val t = tipo ?: contentResolver.getType(uri)
+        if (t == "application/pdf" || uri.path?.endsWith(".pdf", ignoreCase = true) == true) stato.importaPdf(uri)
+    }
+
+    // Il tasto della penna si ascolta a livello di finestra, cosi' funziona su ogni schermata.
+    override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        tasto.evento(ev)
+        return super.dispatchGenericMotionEvent(ev)
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        tasto.evento(ev)
+        luce.evento(ev)
+        return super.dispatchTouchEvent(ev)
+    }
+
+    private fun doppioClic() {
+        when (stato.preferenze.doppioClic) {
+            DoppioClic.NUOVA_NOTA -> stato.nuovaNota(origine = "penna")
+            DoppioClic.GOMMA -> sessione?.alternaGomma()
+            DoppioClic.NIENTE -> Unit
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        luce.rilascia()
+        sessione?.salvaOra()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        // Lo stato e' di questa activity: alla sua fine si fermano anche i lavori in sottofondo.
+        if (::stato.isInitialized) stato.chiudi()
+    }
+
+    companion object {
+        const val AZIONE_NUOVA_NOTA = "it.frumorn.tratto.NUOVA_NOTA"
+        const val AZIONE_APRI_NOTA = "it.frumorn.tratto.APRI_NOTA"
+        const val EXTRA_NOTA = "it.frumorn.tratto.extra.NOTA"
+
+        private const val CHIAVE_RICERCA = "stato.ricerca"
+        private const val CHIAVE_FILTRO = "stato.filtro"
+        private const val CHIAVE_CARTELLA = "stato.filtro.cartella"
+        private const val CHIAVE_SCHERMATA = "stato.schermata"
+        private const val CHIAVE_NOTA = "stato.schermata.nota"
+        private const val CHIAVE_ORIGINE = "stato.schermata.origine"
+        private const val FILTRO_TUTTE = "tutte"
+        private const val FILTRO_PREFERITE = "preferite"
+        private const val FILTRO_LIBRI = "libri"
+        private const val FILTRO_CESTINO = "cestino"
+        private const val FILTRO_CARTELLA = "cartella"
+        private const val SCHERMATA_LIBRERIA = "libreria"
+        private const val SCHERMATA_IMPOSTAZIONI = "impostazioni"
+        private const val SCHERMATA_LEZIONE = "lezione"
+        private const val SCHERMATA_VERIFICHE = "verifiche"
+        private const val SCHERMATA_EDITOR = "editor"
+    }
+}
